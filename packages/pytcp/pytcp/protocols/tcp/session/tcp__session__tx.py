@@ -610,7 +610,14 @@ class TcpTxEngine:
                 return
 
         # Check if we need to (re)transmit final FIN packet.
-        if session._state in {FsmState.FIN_WAIT_1, FsmState.LAST_ACK} and session._snd_seq.nxt != session._snd_seq.fin:
+        # CLOSING belongs in the set: it can be entered before
+        # the FIN went out, when the peer's FIN arrives in the
+        # tick between the ESTABLISHED -> FIN_WAIT_1 transition
+        # and our FIN.
+        if (
+            session._state in {FsmState.FIN_WAIT_1, FsmState.CLOSING, FsmState.LAST_ACK}
+            and session._snd_seq.nxt != session._snd_seq.fin
+        ):
             __debug__ and log(
                 "tcp-ss",
                 f"[{session}] - Transmitting final FIN packet_rx_md: seq {session._snd_seq.nxt}",

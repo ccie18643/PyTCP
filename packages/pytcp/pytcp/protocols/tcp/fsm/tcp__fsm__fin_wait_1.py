@@ -96,8 +96,13 @@ def fsm__fin_wait_1__packet(session: TcpSession, packet_rx_md: TcpMetadata) -> N
             # Immediately acknowledge the received data if any.
             if packet_rx_md.tcp__data:
                 session._transmit_packet(flag_ack=True)
-            # Check if packet acks our FIN.
-            if ge32(packet_rx_md.tcp__ack, session._snd_seq.fin):
+            # Check if packet acks our FIN. Only a FIN that was
+            # sent can be acknowledged: until it is, 'SND.FIN' is
+            # 0 and 'ack >= SND.FIN' would hold for any ACK below
+            # 2**31, so an ACK arriving in the tick between the
+            # ESTABLISHED -> FIN_WAIT_1 transition and the FIN
+            # would strand the FIN unsent.
+            if session._snd_seq.fin_sent and ge32(packet_rx_md.tcp__ack, session._snd_seq.fin):
                 # Change state to FIN_WAIT_2.
                 session._change_state(FsmState.FIN_WAIT_2)
             return
@@ -126,8 +131,10 @@ def fsm__fin_wait_1__packet(session: TcpSession, packet_rx_md: TcpMetadata) -> N
                 "tcp-ss",
                 f"[{session}] - Sent final ACK ({session._rcv_seq.nxt}) packet",
             )
-            # Check if packet acks our FIN.
-            if ge32(packet_rx_md.tcp__ack, session._snd_seq.fin):
+            # Check if packet acks our FIN (one that was sent; see
+            # the ACK branch above). Otherwise CLOSING, which
+            # sends the FIN if it has not left yet.
+            if session._snd_seq.fin_sent and ge32(packet_rx_md.tcp__ack, session._snd_seq.fin):
                 # Change state to TIME_WAIT
                 session._change_state(FsmState.TIME_WAIT)
                 # Initialize TIME_WAIT delay.
