@@ -520,3 +520,79 @@ class TestTcpClose__Simultaneous(TcpTestCase):
             stack.sockets,
             msg="Socket must be unregistered after the CLOSED transition.",
         )
+
+    def test__close_simultaneous__peer_fin_before_our_fin_is_emitted_enters_closing_and_emits_fin(self) -> None:
+        """
+        Ensure a peer FIN+ACK that reaches a FIN_WAIT_1 session
+        before its own FIN has been emitted moves it to CLOSING, not
+        TIME_WAIT (the peer cannot have acknowledged a FIN that was
+        never sent), and that CLOSING then emits the FIN and moves
+        to TIME_WAIT once the peer acknowledges it.
+
+        Reference: RFC 9293 §3.10.7.4 (FIN-WAIT-1: a FIN whose ACK does not cover ours enters CLOSING).
+        Reference: RFC 9293 §3.10.7.4 (CLOSING: enter TIME-WAIT once the ACK acknowledges our FIN).
+        """
+
+        session = self._drive_handshake_to_established(iss=LOCAL__ISS, peer_iss=PEER__ISS)
+
+        session.close()
+        self.assertEqual(
+            self._advance(ms=1),
+            [],
+            msg="Setup precondition: the ESTABLISHED -> FIN_WAIT_1 transition tick emits no segment.",
+        )
+        self.assertFalse(
+            session._snd_seq.fin_sent,
+            msg="Setup precondition: the FIN must not have been emitted yet.",
+        )
+
+        peer_fin = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 1,
+            ack=LOCAL__ISS + 1,
+            flags=("FIN", "ACK"),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_fin)
+        self.assertIs(
+            session.state,
+            FsmState.CLOSING,
+            msg=(
+                "A peer FIN that arrives before our FIN was emitted "
+                "cannot acknowledge it; the session must enter CLOSING. "
+                f"Got state: {session.state!r}."
+            ),
+        )
+
+        fin_tx = self._advance(ms=1)
+        fins = [seg for seg in map(self._parse_tx, fin_tx) if "FIN" in seg.flags]
+        self.assertEqual(
+            len(fins),
+            1,
+            msg=f"CLOSING must emit our FIN on its next tick. Got: {fin_tx!r}.",
+        )
+        self._assert_segment(
+            fins[0],
+            flags=frozenset({"FIN", "ACK"}),
+            sport=STACK__PORT,
+            dport=PEER__PORT,
+            seq=LOCAL__ISS + 1,
+            ack=PEER__ISS + 2,
+            payload=b"",
+        )
+
+        peer_ack_of_fin = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 2,
+            ack=LOCAL__ISS + 2,
+            flags=("ACK",),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_ack_of_fin)
+        self.assertIs(
+            session.state,
+            FsmState.TIME_WAIT,
+            msg="The peer's ACK of our FIN must move the session from CLOSING to TIME_WAIT.",
+        )

@@ -530,8 +530,10 @@ class TestTcpSeqWraparound__FinAck(TcpTestCase):
 
         # Pre-position state so SND.FIN straddles the wrap. The
         # FIN occupies 1 byte of seq space at SND.FIN; peer's
-        # expected ACK is SND.FIN + 1.
+        # expected ACK is SND.FIN + 1. The FIN counts as sent:
+        # only a sent FIN can be acknowledged.
         session._snd_seq.fin = 0xFFFF_FFFF
+        session._snd_seq.fin_sent = True
         session._snd_seq.una = 0xFFFF_FFFE
         session._snd_seq.nxt = 0x0000_0000
         session._snd_seq.max = 0x0000_0000

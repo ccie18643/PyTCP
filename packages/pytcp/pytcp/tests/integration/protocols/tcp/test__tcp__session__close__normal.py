@@ -1492,6 +1492,185 @@ class TestTcpClose__Normal(TcpTestCase):
             msg="State must remain CLOSE_WAIT after OOO post-FIN data.",
         )
 
+    def test__close_active__ack_before_fin_is_emitted_does_not_acknowledge_the_fin(self) -> None:
+        """
+        Ensure an ACK that reaches a FIN_WAIT_1 session before its
+        FIN has been emitted (the tick between the ESTABLISHED ->
+        FIN_WAIT_1 transition and the FIN) is not taken as an
+        acknowledgment of that FIN: the session stays in
+        FIN_WAIT_1, emits its FIN on the next tick, and moves to
+        FIN_WAIT_2 only once the peer acknowledges it. With
+        'SND.FIN' still 0 before the FIN is sent, an ACK below
+        2**31 (as 'ack = LOCAL__ISS + 1' is) would otherwise pass
+        'ack >= SND.FIN' and strand the FIN unsent.
+
+        Reference: RFC 9293 §3.10.4 (CLOSE in ESTABLISHED: form a FIN segment and send it).
+        Reference: RFC 9293 §3.10.7.4 (FIN-WAIT-1: enter FIN-WAIT-2 once the FIN segment is acknowledged).
+        """
+
+        session = self._drive_handshake_to_established(iss=LOCAL__ISS, peer_iss=PEER__ISS)
+
+        session.close()
+        self.assertEqual(
+            self._advance(ms=1),
+            [],
+            msg="Setup precondition: the ESTABLISHED -> FIN_WAIT_1 transition tick emits no segment.",
+        )
+        self.assertIs(
+            session.state,
+            FsmState.FIN_WAIT_1,
+            msg="Setup precondition: state must be FIN_WAIT_1 after the transition tick.",
+        )
+        self.assertFalse(
+            session._snd_seq.fin_sent,
+            msg="Setup precondition: the FIN must not have been emitted yet.",
+        )
+
+        # The peer's ACK of everything it has seen so far - as a
+        # peer sends for a duplicate of our last segment - lands
+        # before our FIN has left.
+        peer_dup_ack = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 1,
+            ack=LOCAL__ISS + 1,
+            flags=("ACK",),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_dup_ack)
+        self.assertIs(
+            session.state,
+            FsmState.FIN_WAIT_1,
+            msg=(
+                "An ACK that arrives before our FIN was emitted cannot "
+                "acknowledge it; the session must stay in FIN_WAIT_1. "
+                f"Got state: {session.state!r}."
+            ),
+        )
+
+        fin_tx = self._advance(ms=1)
+        self.assertEqual(
+            len(fin_tx),
+            1,
+            msg="The next FIN_WAIT_1 tick must emit our FIN+ACK.",
+        )
+        self._assert_segment(
+            self._parse_tx(fin_tx[0]),
+            flags=frozenset({"FIN", "ACK"}),
+            sport=STACK__PORT,
+            dport=PEER__PORT,
+            seq=LOCAL__ISS + 1,
+            ack=PEER__ISS + 1,
+            payload=b"",
+        )
+
+        peer_ack_of_fin = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 1,
+            ack=LOCAL__ISS + 2,
+            flags=("ACK",),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_ack_of_fin)
+        self.assertIs(
+            session.state,
+            FsmState.FIN_WAIT_2,
+            msg="The peer's ACK of our FIN must move the session to FIN_WAIT_2.",
+        )
+
+    def test__close_passive__ack_before_fin_is_emitted_does_not_close_last_ack(self) -> None:
+        """
+        Ensure an ACK that reaches a LAST_ACK session before its FIN
+        has been emitted (the tick between the CLOSE_WAIT ->
+        LAST_ACK transition and the FIN) does not delete the TCB:
+        before the FIN, 'ack == SND.NXT' holds for any ACK of all
+        our data. The session stays in LAST_ACK, emits its FIN on
+        the next tick, and reaches CLOSED only once the peer
+        acknowledges it.
+
+        Reference: RFC 9293 §3.10.4 (CLOSE in CLOSE-WAIT: queue a FIN and enter LAST-ACK).
+        Reference: RFC 9293 §3.10.7.4 (LAST-ACK: delete the TCB once our FIN is acknowledged).
+        """
+
+        session = self._drive_handshake_to_established(iss=LOCAL__ISS, peer_iss=PEER__ISS)
+
+        peer_fin = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 1,
+            ack=LOCAL__ISS + 1,
+            flags=("FIN", "ACK"),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_fin)
+        self._advance(ms=1)  # CLOSE_WAIT's delayed ACK of the peer's FIN.
+        session.close()
+        self.assertEqual(
+            self._advance(ms=1),
+            [],
+            msg="Setup precondition: the CLOSE_WAIT -> LAST_ACK transition tick emits no segment.",
+        )
+        self.assertIs(
+            session.state,
+            FsmState.LAST_ACK,
+            msg="Setup precondition: state must be LAST_ACK after the transition tick.",
+        )
+        self.assertFalse(
+            session._snd_seq.fin_sent,
+            msg="Setup precondition: the FIN must not have been emitted yet.",
+        )
+
+        peer_dup_ack = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 2,
+            ack=LOCAL__ISS + 1,
+            flags=("ACK",),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_dup_ack)
+        self.assertIs(
+            session.state,
+            FsmState.LAST_ACK,
+            msg=(
+                "An ACK that arrives before our FIN was emitted cannot "
+                "acknowledge it; the session must stay in LAST_ACK. "
+                f"Got state: {session.state!r}."
+            ),
+        )
+
+        fin_tx = self._advance(ms=1)
+        self.assertEqual(
+            len(fin_tx),
+            1,
+            msg="The next LAST_ACK tick must emit our FIN+ACK.",
+        )
+        self._assert_segment(
+            self._parse_tx(fin_tx[0]),
+            flags=frozenset({"FIN", "ACK"}),
+            sport=STACK__PORT,
+            dport=PEER__PORT,
+            seq=LOCAL__ISS + 1,
+            ack=PEER__ISS + 2,
+            payload=b"",
+        )
+
+        peer_ack_of_fin = build_tcp4(
+            sport=PEER__PORT,
+            dport=STACK__PORT,
+            seq=PEER__ISS + 2,
+            ack=LOCAL__ISS + 2,
+            flags=("ACK",),
+            win=PEER__WIN,
+        )
+        self._drive_rx(frame=peer_ack_of_fin)
+        self.assertIs(
+            session.state,
+            FsmState.CLOSED,
+            msg="The peer's ACK of our FIN must close the session.",
+        )
+
 
 class TestTcpClose__IdempotencyHalfClose(TcpTestCase):
     """

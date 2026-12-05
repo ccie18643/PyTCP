@@ -85,9 +85,13 @@ def fsm__last_ack__packet(session: TcpSession, packet_rx_md: TcpMetadata) -> Non
             packet_rx_md.tcp__flag_rst,
         }
     ):
-        # Packet sanity check.
-        if packet_rx_md.tcp__ack == session._snd_seq.nxt and in_range32(
-            packet_rx_md.tcp__ack, session._snd_seq.una, session._snd_seq.max
+        # Packet sanity check. Only a FIN that was sent can be
+        # acknowledged: before it has advanced 'SND.NXT',
+        # 'ack == SND.NXT' holds for any ACK of all our data.
+        if (
+            session._snd_seq.fin_sent
+            and packet_rx_md.tcp__ack == session._snd_seq.nxt
+            and in_range32(packet_rx_md.tcp__ack, session._snd_seq.una, session._snd_seq.max)
         ):
             session._change_state(FsmState.CLOSED)
             return
